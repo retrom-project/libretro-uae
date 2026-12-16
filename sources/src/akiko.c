@@ -146,6 +146,10 @@
 
 */
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/threading.h>
+#endif
 #include "sysconfig.h"
 #include "sysdeps.h"
 
@@ -1595,12 +1599,10 @@ static void akiko_thread (void *null)
 		if (sector >= 0 && is_valid_data_sector(sector) &&
 			(sector_buffer_sector_1 < 0 || sector < sector_buffer_sector_1 || sector >= sector_buffer_sector_1 + SECTOR_BUFFER_SIZE * 2 / 3 || secnum != SECTOR_BUFFER_SIZE)) {
 			int blocks;
-			memset (sector_buffer_info_2, 0, SECTOR_BUFFER_SIZE);
-#if AKIKO_DEBUG_IO_CMD
-			if (log_cd32 > 0)
-				write_log (_T("CD32: filling buffer sector=%d\n"), sector);
-#endif
-			sector_buffer_sector_2 = sector;
+			uae_u8 *buf = sector_buffer_2;
+			uae_u8 *info = sector_buffer_info_2;
+			int req_sector = sector;
+			int req_unit = unitnum;
 			if (!is_valid_data_sector(sector + SECTOR_BUFFER_SIZE)) {
 				for (blocks = SECTOR_BUFFER_SIZE; blocks > 0; blocks--) {
 					if (is_valid_data_sector(sector + blocks))
@@ -1609,34 +1611,48 @@ static void akiko_thread (void *null)
 			} else {
 				blocks = SECTOR_BUFFER_SIZE;
 			}
-			if (blocks) {
-				int ok = sys_command_cd_rawread (unitnum, sector_buffer_2, sector, blocks, 2352);
+			uae_sem_post (&akiko_sem);
+			if (blocks && buf && info) {
+				memset (info, 0, SECTOR_BUFFER_SIZE);
+#if AKIKO_DEBUG_IO_CMD
+				if (log_cd32 > 0)
+					write_log (_T("CD32: filling buffer sector=%d\n"), req_sector);
+#endif
+				int ok = sys_command_cd_rawread (req_unit, buf, req_sector, blocks, 2352);
 				if (!ok) {
 					int offset = 0;
+					int cur_sector = req_sector;
 					while (offset < SECTOR_BUFFER_SIZE) {
 						int readok = 0;
-						if (is_valid_data_sector(sector))
-							readok = sys_command_cd_rawread (unitnum, sector_buffer_2 + offset * 2352, sector, 1, 2352);
-						sector_buffer_info_2[offset] = readok ? 3 : 0;
+						if (is_valid_data_sector(cur_sector))
+							readok = sys_command_cd_rawread (req_unit, buf + offset * 2352, cur_sector, 1, 2352);
+						info[offset] = readok ? 3 : 0;
 						offset++;
-						sector++;
+						cur_sector++;
 					}
 				} else {
 					for (int i = 0; i < SECTOR_BUFFER_SIZE; i++)
-						sector_buffer_info_2[i] = i < blocks ? 3 : 0;
+						info[i] = i < blocks ? 3 : 0;
 				}
-				tmp1 = sector_buffer_info_1;
-				sector_buffer_info_1 = sector_buffer_info_2;
-				sector_buffer_info_2 = tmp1;
-				tmp2 = sector_buffer_1;
-				sector_buffer_1 = sector_buffer_2;
-				sector_buffer_2 = tmp2;
-				tmp3 = sector_buffer_sector_1;
-				sector_buffer_sector_1 = sector_buffer_sector_2;
-				sector_buffer_sector_2 = tmp3;
+				uae_sem_wait (&akiko_sem);
+				if (akiko_thread_running && sector_buffer_1 && sector_buffer_2 == buf &&
+					sector_buffer_info_1 && sector_buffer_info_2 == info) {
+					sector_buffer_sector_2 = req_sector;
+					tmp1 = sector_buffer_info_1;
+					sector_buffer_info_1 = sector_buffer_info_2;
+					sector_buffer_info_2 = tmp1;
+					tmp2 = sector_buffer_1;
+					sector_buffer_1 = sector_buffer_2;
+					sector_buffer_2 = tmp2;
+					tmp3 = sector_buffer_sector_1;
+					sector_buffer_sector_1 = sector_buffer_sector_2;
+					sector_buffer_sector_2 = tmp3;
+				}
+				uae_sem_post (&akiko_sem);
 			}
+		} else {
+			uae_sem_post (&akiko_sem);
 		}
-		uae_sem_post (&akiko_sem);
 		sleep_millis (10);
 	}
 	akiko_thread_running = -1;
@@ -2315,7 +2331,16 @@ void restore_akiko_final(void)
 		write_comm_pipe_u32(&requests, last_play_end, 0);
 		write_comm_pipe_u32(&requests, 0, 1);
 		if (!cdrom_paused) {
+#ifdef __EMSCRIPTEN__
+			if (emscripten_is_main_runtime_thread()) {
+				while (uae_sem_trywait(&cda_sem) != 0)
+					emscripten_sleep(1);
+			} else {
+				uae_sem_wait(&cda_sem);
+			}
+#else
 			uae_sem_wait(&cda_sem);
+#endif
 		} else {
 			write_comm_pipe_u32(&requests, 0x0102, 1); // pause
 		}

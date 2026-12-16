@@ -1,3 +1,8 @@
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/threading.h>
+#include <pthread.h>
+#endif
 #include "libretro-core.h"
 #include "libretro-glue.h"
 #include "libretro-graph.h"
@@ -2645,6 +2650,28 @@ UINT32 logical_to_chd_lba(cdrom_file *file, UINT32 loglba, UINT32 *tracknum)
  * @return  null if it fails, else a cdrom_file*.
  */
 
+UINT8 m_cache[CD_FRAME_SIZE*CD_FRAMES_PER_HUNK*2] = {0};
+UINT32 m_cachehunk = ~0U;
+#ifdef __EMSCRIPTEN__
+static pthread_mutex_t chd_read_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void chd_lock_read(void)
+{
+	if (emscripten_is_main_runtime_thread()) {
+		while (pthread_mutex_trylock(&chd_read_mutex) != 0)
+			emscripten_sleep(1);
+		return;
+	}
+	pthread_mutex_lock(&chd_read_mutex);
+}
+static void chd_unlock_read(void)
+{
+	pthread_mutex_unlock(&chd_read_mutex);
+}
+#else
+static void chd_lock_read(void) {}
+static void chd_unlock_read(void) {}
+#endif
+
 cdrom_file *cdrom_open(chd_file *chd)
 {
 	int i;
@@ -2655,6 +2682,9 @@ cdrom_file *cdrom_open(chd_file *chd)
 	/* punt if no CHD */
 	if (!chd)
 		return NULL;
+	chd_lock_read();
+	m_cachehunk = ~0U;
+	chd_unlock_read();
 
 	/* validate the CHD information */
 	if (chd->header.hunkbytes % CD_FRAME_SIZE != 0)
@@ -2756,6 +2786,9 @@ void cdrom_close(cdrom_file *file)
 {
 	if (file == NULL)
 		return;
+	chd_lock_read();
+	m_cachehunk = ~0U;
+	chd_unlock_read();
 
 	if (file->chd == NULL)
 	{
@@ -2769,10 +2802,6 @@ void cdrom_close(cdrom_file *file)
 	    free(file);
 	file = NULL;
 }
-
-
-UINT8 m_cache[CD_FRAME_SIZE*CD_FRAMES_PER_HUNK*2] = {0};
-UINT32 m_cachehunk = 0;
 
 /**
  * @fn  std::error_condition chd_file::read_bytes(uint64_t offset, void *buffer, uint32_t bytes)
@@ -2791,7 +2820,12 @@ UINT32 m_cachehunk = 0;
 
 chd_error chd_read_bytes(chd_file *chd, UINT64 offset, void *buffer, UINT32 bytes)
 {
-    UINT32 m_hunkbytes = chd->header.hunkbytes;
+	if (bytes == 0)
+		return CHDERR_NONE;
+	UINT32 m_hunkbytes = chd->header.hunkbytes;
+	chd_error err = CHDERR_NONE;
+
+	chd_lock_read();
 
 	// iterate over hunks
 	UINT32 first_hunk = offset / m_hunkbytes;
@@ -2804,18 +2838,21 @@ chd_error chd_read_bytes(chd_file *chd, UINT64 offset, void *buffer, UINT32 byte
 		UINT32 endoffs = (curhunk == last_hunk) ? ((offset + bytes - 1) % m_hunkbytes) : (m_hunkbytes - 1);
 
 		// if it's a full block, just read directly from disk unless it's the cached hunk
-		chd_error err = CHDERR_NONE;
+		err = CHDERR_NONE;
 		if (startoffs == 0 && endoffs == m_hunkbytes - 1 && curhunk != m_cachehunk)
-			err = chd_read(chd, curhunk, &dest);
+			err = chd_read(chd, curhunk, dest);
 
 		// otherwise, read from the cache
 		else
 		{
 			if (curhunk != m_cachehunk)
 			{
-				err = chd_read(chd, curhunk, &m_cache);
+				err = chd_read(chd, curhunk, m_cache);
 				if (err != CHDERR_NONE)
+				{
+					chd_unlock_read();
 					return err;
+				}
 				m_cachehunk = curhunk;
 			}
 			memcpy(dest, &m_cache[startoffs], endoffs + 1 - startoffs);
@@ -2823,9 +2860,13 @@ chd_error chd_read_bytes(chd_file *chd, UINT64 offset, void *buffer, UINT32 byte
 
 		// handle errors and advance
 		if (err != CHDERR_NONE)
+		{
+			chd_unlock_read();
 			return err;
+		}
 		dest += endoffs + 1 - startoffs;
 	}
+	chd_unlock_read();
 	return CHDERR_NONE;
 }
 

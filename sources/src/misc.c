@@ -8,6 +8,10 @@
  * Copyright 2010-2013 Mustafa TUFAN
  */
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/threading.h>
+#endif
 #include "sysconfig.h"
 #include "sysdeps.h"
 
@@ -242,6 +246,10 @@ static int sleep_millis2 (int ms, bool main)
 
 	if (main)
 		return 0;
+#ifdef __EMSCRIPTEN__
+	else if (emscripten_is_main_runtime_thread())
+		emscripten_sleep(ms > 0 ? (unsigned int)ms : 1U);
+#endif
 	else
 		uae_msleep(ms);
 

@@ -11,6 +11,10 @@
 * Copyright 2010-2013 Toni Wilen
 *
 */
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/threading.h>
+#endif
 #include "sysconfig.h"
 #include "sysdeps.h"
 
@@ -326,7 +330,16 @@ void sub_to_deinterleaved (const uae_u8 *s, uae_u8 *d)
 static int getsub_deinterleaved (uae_u8 *dst, struct cdunit *cdu, struct cdtoc *t, int sector)
 {
 	int ret = 0;
+#ifdef __EMSCRIPTEN__
+	if (emscripten_is_main_runtime_thread()) {
+		while (uae_sem_trywait (&cdu->sub_sem) != 0)
+			emscripten_sleep(1);
+	} else {
+		uae_sem_wait (&cdu->sub_sem);
+	}
+#else
 	uae_sem_wait (&cdu->sub_sem);
+#endif
 	if (t->subcode) {
 		if (t->enctype == ENC_CHD) {
 #ifdef WITH_CHD
