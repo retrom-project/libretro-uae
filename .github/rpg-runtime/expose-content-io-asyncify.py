@@ -65,6 +65,12 @@ AL_BUF_OFFSET_QUEUE_MARKER = (
 AL_BUF_OFFSET_QUEUE_REPLACEMENT = (
     b"else if(src.audioQueue[0]){src.bufOffset=Math.max(0,(currentTime-src.audioQueue[0]._startTime)*src.playbackRate)}"
 )
+AL_BUF_OFFSET_FALLBACK_MARKER = (
+    b"if(currentTime<nextStartTime){src.bufOffset=(currentTime-src.bufStartTime)*src.playbackRate;break}"
+)
+AL_BUF_OFFSET_FALLBACK_REPLACEMENT = (
+    b"if(currentTime<nextStartTime){src.bufOffset=Math.max(0,(currentTime-src.bufStartTime)*src.playbackRate);break}"
+)
 
 
 def patch_payload(payload: bytes) -> bytes:
@@ -192,6 +198,9 @@ def patch_payload(payload: bytes) -> bytes:
     if payload.count(AL_BUF_OFFSET_QUEUE_MARKER) != 1:
         raise ValueError("EMULATORJS_RUNTIME_OPENAL_OFFSET_QUEUE_INVALID")
     payload = payload.replace(AL_BUF_OFFSET_QUEUE_MARKER, AL_BUF_OFFSET_QUEUE_REPLACEMENT, 1)
+    if payload.count(AL_BUF_OFFSET_FALLBACK_MARKER) != 1:
+        raise ValueError("EMULATORJS_RUNTIME_OPENAL_OFFSET_FALLBACK_INVALID")
+    payload = payload.replace(AL_BUF_OFFSET_FALLBACK_MARKER, AL_BUF_OFFSET_FALLBACK_REPLACEMENT, 1)
     return payload
 
 

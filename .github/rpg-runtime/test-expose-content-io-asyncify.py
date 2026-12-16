@@ -32,6 +32,7 @@ def sample_payload() -> bytes:
         + mod.AL_PROCESSED_MARKER
         + mod.AL_BUF_START_MARKER
         + mod.AL_BUF_OFFSET_QUEUE_MARKER
+        + mod.AL_BUF_OFFSET_FALLBACK_MARKER
     )
 
 
@@ -49,6 +50,7 @@ def run_unit_tests() -> None:
         b"AL.updateSourceTime(src);return src.bufsProcessed;",
         b"var preRoll=0;",
         b"Math.max(0,(currentTime-src.audioQueue[0]._startTime)*src.playbackRate)",
+        b"Math.max(0,(currentTime-src.bufStartTime)*src.playbackRate)",
     ]:
         assert needle in patched, f"missing expected patch snippet: {needle!r}"
 
@@ -100,6 +102,23 @@ if (r1 !== 0 || stream.position !== 116) throw new Error("unwind restore failed:
 Asyncify.state = Asyncify.State.Rewinding;
 const r2 = doReadv(stream, 0, 2);
 if (r2 !== 48 || stream.position !== 148 || reads !== 3) throw new Error("rewind resume failed: " + r2 + " pos=" + stream.position + " reads=" + reads);
+// Verify OpenAL preRoll + fallback clamp never produces a negative bufOffset
+const AL = {{ buffers: {{ 0: {{}}, 1: {{}}, 2: {{}}, 3: {{}}, 4: {{}} }} }};
+const currentTime = 10.0;
+const src = {{
+  type: 4137,
+  bufStartTime: Number.NEGATIVE_INFINITY,
+  bufOffset: 0,
+  playbackRate: 1,
+  bufsProcessed: 0,
+  audioQueue: [],
+  bufQueue: [{{ id: 1, length: 1024, audioBuf: {{ duration: 0.016 }} }}],
+}};
+const startPatch = {mod.AL_BUF_START_REPLACEMENT.decode("utf-8")!r};
+const fallbackPatch = {mod.AL_BUF_OFFSET_FALLBACK_REPLACEMENT.decode("utf-8")!r};
+new Function("AL", "currentTime", "src", startPatch + ";var nextStartTime=src.bufStartTime+src.bufQueue[0].audioBuf.duration/src.playbackRate;for(var i=0;i<1;i++){{" + fallbackPatch + "}}")(AL, currentTime, src);
+if (!(src.bufStartTime > currentTime)) throw new Error("expected preRoll > 0, got " + src.bufStartTime);
+if (src.bufOffset !== 0) throw new Error("expected clamped bufOffset === 0, got " + src.bufOffset);
 """
         subprocess.run(["node", "-e", js_test], check=True)
 
@@ -117,6 +136,8 @@ def verify_built_artifacts(built_js: Path, built_wasm: Path) -> None:
         b'cmd:"retromContentRead"',
         b"AL.updateSourceTime(src);return src.state;",
         b"AL.updateSourceTime(src);return src.bufsProcessed;",
+        b"Math.max(0,(currentTime-src.audioQueue[0]._startTime)*src.playbackRate)",
+        b"Math.max(0,(currentTime-src.bufStartTime)*src.playbackRate)",
     ]:
         assert required in js_bytes, f"built JS missing {required!r}"
     assert re.search(rb"importPattern=/\^\([^)]*\bfd_read\b[^)]*\)\$/", js_bytes), "built JS missing fd_read in importPattern"
