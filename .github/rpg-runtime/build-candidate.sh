@@ -6,13 +6,12 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 output=${1:?absolute empty output directory is required}
 recipe="$root/.github/rpg-runtime/candidate_descriptor.py"
 python3 "$recipe" prepare "$output"
-test -n "${RETROM_EMSDK_ROOT:-}" && test -f "$RETROM_EMSDK_ROOT/emsdk_env.sh"
-source "$RETROM_EMSDK_ROOT/emsdk_env.sh" >/dev/null 2>&1
+python3 "$root/.github/rpg-runtime/test-expose-content-io-asyncify.py"
 
 mkdir -p "$root/.retrom-build"
 work=$(mktemp -d "$root/.retrom-build/candidate.XXXXXX")
 trap 'rm -rf "$work"' EXIT INT TERM
-mkdir -p "$work/core" "$work/retroarch" "$work/EmulatorJS/data/cores" "$work/stage"
+mkdir -p "$work/core" "$work/retroarch" "$work/EmulatorJS/data/cores" "$work/raw" "$work/stage"
 source_digest=$(python3 "$recipe" digest "$output")
 python3 "$recipe" paths "$output" > "$work/paths"
 tar --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=go-w -C "$root" \
@@ -26,20 +25,32 @@ git -C "$work/retroarch" fetch -q --depth=1 origin "$retroarch_commit"
 git -C "$work/retroarch" checkout -q --detach FETCH_HEAD
 test "$(git -C "$work/retroarch" rev-parse HEAD)" = "$retroarch_commit"
 
-export SOURCE_DATE_EPOCH=1722900000
-emmake make -C "$work/core" -f Makefile clean platform=emscripten EMULATORJS_THREADS=1 > "$work/build.log" 2>&1
-emmake make -C "$work/core" -j4 -f Makefile platform=emscripten EMULATORJS_THREADS=1 \
-  INITIAL_HEAP=268435456 AUTO_MEMORY_GROWTH=1 >> "$work/build.log" 2>&1 || { tail -100 "$work/build.log" >&2; exit 1; }
-install -m 0644 "$work/core/puae_libretro_emscripten.bc" "$work/retroarch/emulatorjs/"
-(
-  cd "$work/retroarch/emulatorjs"
-  emmake ./build-emulatorjs.sh --threads --clean
-) >> "$work/build.log" 2>&1 || { tail -100 "$work/build.log" >&2; exit 1; }
-if grep -q 'undefined symbol:' "$work/build.log"; then tail -100 "$work/build.log" >&2; exit 1; fi
+export RETROM_BUILD_JOBS="${RETROM_BUILD_JOBS:-4}"
+if [[ -n "${RETROM_EMSDK_ROOT:-}" && -f "$RETROM_EMSDK_ROOT/emsdk_env.sh" ]]; then
+  source "$RETROM_EMSDK_ROOT/emsdk_env.sh" >/dev/null 2>&1
+  bash "$root/.github/rpg-runtime/build-core-inner.sh" "$work" "$work/raw" > "$work/build.log" 2>&1 \
+    || { tail -120 "$work/build.log" >&2; exit 1; }
+else
+  export RETROM_HOST_UID="$(id -u)"
+  export RETROM_HOST_GID="$(id -g)"
+  docker run --rm --platform linux/amd64 --hostname retrom-puae \
+    --env RETROM_HOST_UID --env RETROM_HOST_GID --env RETROM_BUILD_JOBS \
+    --volume "$root/.github/rpg-runtime:/recipe:ro" \
+    --volume "$work:/work" \
+    --volume "$work/raw:/output" \
+    emscripten/emsdk@sha256:af45409f3199d88db4b1b03af0098532c8fb33a375ac257463eeb0a622870d06 \
+    bash /recipe/build-core-inner.sh /work /output > "$work/build.log" 2>&1 \
+    || { tail -120 "$work/build.log" >&2; exit 1; }
+fi
+if grep -q 'undefined symbol:' "$work/build.log"; then tail -120 "$work/build.log" >&2; exit 1; fi
 
-7z x -bd -bso0 -bsp0 -o"$work/stage" \
-  "$work/EmulatorJS/data/cores/puae-thread-wasm.data" >/dev/null
+install -m 0644 "$work/raw/puae_libretro.js" "$work/stage/puae_libretro.js"
+install -m 0644 "$work/raw/puae_libretro.wasm" "$work/stage/puae_libretro.wasm"
 test -f "$work/stage/puae_libretro.js" && test -f "$work/stage/puae_libretro.wasm"
+python3 "$root/.github/rpg-runtime/expose-content-io-asyncify.py" "$work/stage/puae_libretro.js"
+python3 "$root/.github/rpg-runtime/test-expose-content-io-asyncify.py" \
+  --built-js "$work/stage/puae_libretro.js" --built-wasm "$work/stage/puae_libretro.wasm"
+
 {
   printf '%s\n\n' '# PUAE browser core license' '## PUAE'
   cat "$root/COPYING"
